@@ -26,6 +26,11 @@ function runAllTests() {
   test_normaliseFlexCash();
   test_parseFlexEnvelope();
   test_extractFlexElements();
+  test_parseFlexAccounts();
+  test_readFlexAccounts();
+  test_groupFlexAccounts();
+  test_planAccountSyncs();
+  test_syncIbkrPositionsAcrossAccounts();
   test_planHoldingsSync();
   test_planHoldingsSyncRunsOutOfRoom();
   test_deriveQuantityFromPositionValue();

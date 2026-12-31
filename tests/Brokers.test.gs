@@ -306,3 +306,104 @@ function test_clearedRowsMustKeepManagedFormulas() {
   Assert.isTrue(f.E.indexOf('ISBLANK(C42)') > -1,
     'clears: canonical E renders empty on a blank ticker, so a cleared row stays visually blank');
 }
+
+function test_parseFlexAccounts() {
+  const one = _parseFlexAccounts(" IBKR ");
+  Assert.isTrue(one.ok && one.single === "IBKR", 'accounts: a plain name still means one account');
+
+  const many = _parseFlexAccounts("u111=IBKR, U222 = IBKR Roth,U333=IBKR");
+  Assert.isTrue(many.ok, 'accounts: a mapping is accepted');
+  Assert.equal(many.byId.U111, "IBKR", 'accounts: ids are case-insensitive');
+  Assert.equal(many.byId.U222, "IBKR Roth", 'accounts: names may contain spaces');
+  Assert.equal(many.names.length, 2, 'accounts: ids sharing a name form one block');
+
+  Assert.isTrue(!_parseFlexAccounts("").ok, 'accounts: blank refused');
+  Assert.isTrue(!_parseFlexAccounts("U111=IBKR, Roth").ok, 'accounts: an entry without an id is refused');
+  Assert.isTrue(!_parseFlexAccounts("U111=A, U111=B").ok, 'accounts: a duplicate id is refused');
+}
+
+/** Three accounts: two holding positions, one empty. */
+function _multiAccountFlexXml() {
+  const pos = (sym, qty) => `<OpenPosition symbol="${sym}" position="${qty}" markPrice="10" assetCategory="STK" />`;
+  return '<FlexQueryResponse><FlexStatements count="3">' +
+    '<FlexStatement accountId="U111" period="LastBusinessDay"><OpenPositions>' + pos("AMZN", 5) + pos("MSFT", 6) +
+    '</OpenPositions><CashReport><CashReportCurrency currency="USD" endingCash="100" /></CashReport></FlexStatement>' +
+    '<FlexStatement accountId="U222"><OpenPositions>' + pos("AMZN", 7) + '</OpenPositions></FlexStatement>' +
+    '<FlexStatement accountId="U333"><OpenPositions /></FlexStatement>' +
+    '</FlexStatements></FlexQueryResponse>';
+}
+
+function test_readFlexAccounts() {
+  const r = _readFlexAccounts(_multiAccountFlexXml());
+  Assert.equal(Object.keys(r.byId).join(), "U111,U222,U333", 'read: every account is found, even an empty one');
+  Assert.equal(r.byId.U111.length, 3, 'read: positions and cash stay with their account');
+  Assert.equal(r.byId.U222[0].quantity, 7, 'read: the same ticker in two accounts is not mixed up');
+  Assert.equal(r.unparseable, 0, 'read: nothing unparseable');
+
+  const consolidated = _readFlexAccounts('<FlexStatement accountId="ALL">' +
+    '<OpenPosition accountId="U111" symbol="A" position="1" markPrice="1" assetCategory="STK" />' +
+    '<OpenPosition accountId="U222" symbol="B" position="1" markPrice="1" assetCategory="STK" /></FlexStatement>');
+  Assert.equal(Object.keys(consolidated.byId).join(), "U111,U222", 'read: the row\'s own account id wins');
+}
+
+function test_groupFlexAccounts() {
+  const byId = _readFlexAccounts(_multiAccountFlexXml()).byId;
+
+  const g = _groupFlexAccounts(byId, _parseFlexAccounts("U111=IBKR, U222=Roth, U333=Joint"));
+  Assert.isTrue(g.ok, 'group: a full mapping is accepted');
+  Assert.equal(g.groups.map(x => x.name).join(), "IBKR,Roth", 'group: one block per funded account');
+  Assert.equal(g.empty.join(), "Joint", 'group: an empty account is reported, not cleared');
+
+  const merged = _groupFlexAccounts(byId, _parseFlexAccounts("U111=IBKR, U222=IBKR, U333=IBKR"));
+  Assert.equal(merged.groups[0].positions.length, 4, 'group: ids sharing a name are combined');
+
+  const single = _groupFlexAccounts(byId, _parseFlexAccounts("IBKR"));
+  Assert.isTrue(!single.ok && single.reason.indexOf("U222=Name") > -1,
+    'group: several accounts under one bare name is refused, listing the ids to map');
+
+  const unmapped = _groupFlexAccounts(byId, _parseFlexAccounts("U111=IBKR, U222=Roth"));
+  Assert.isTrue(!unmapped.ok && unmapped.reason.indexOf("U333") > -1, 'group: an unmapped account is refused by id');
+
+  const missing = _groupFlexAccounts({ U111: byId.U111 }, _parseFlexAccounts("U111=IBKR, U222=Roth"));
+  Assert.isTrue(!missing.ok && missing.reason.indexOf("U222") > -1, 'group: an account missing from the feed is refused');
+
+  Assert.isTrue(_groupFlexAccounts({ U111: byId.U111 }, _parseFlexAccounts("IBKR")).ok,
+    'group: existing single-account setups are unaffected');
+}
+
+function test_planAccountSyncs() {
+  const blank = () => ["", "", "", "", "", "", ""];
+  const rows = [["IBKR", "", "OLD", 1, "", "", ""], ["Robinhood", "", "GME", 10, "", "", ""], blank(), blank(), blank()];
+  const groups = [
+    { name: "IBKR", positions: [{ ticker: "A", quantity: 1 }, { ticker: "B", quantity: 1 }] },
+    { name: "Roth", positions: [{ ticker: "A", quantity: 2 }] }
+  ];
+  const r = _planAccountSyncs(rows, groups, 2, 6);
+  Assert.isTrue(r.ok, 'multi: both accounts planned');
+  Assert.equal(r.plans[0].startRow, 4, 'multi: the first account relocates past Robinhood');
+  Assert.equal(r.plans[1].startRow, 2, 'multi: the second reuses the row the first vacated');
+  Assert.equal(rows[0][2], "OLD", 'multi: planning does not modify its input');
+
+  groups[1].positions = [1, 2, 3].map(n => ({ ticker: "T" + n, quantity: n }));
+  const full = _planAccountSyncs(rows, groups, 2, 6);
+  Assert.isTrue(!full.ok && full.plans.length === 0, 'multi: if one account does not fit, none are written');
+}
+
+function test_syncIbkrPositionsAcrossAccounts() {
+  // Drives the writer against an in-memory sheet; no network, no live Sheets.
+  const cells = {};
+  const sheet = { getRange: (r, c, nr, nc) => ({
+    setValue: v => { cells[`${r},${c}`] = v; },
+    setFormula: v => { cells[`${r},${c}`] = v; },
+    clearContent: () => { for (let i = 0; i < (nc || 1); i++) cells[`${r},${c + i}`] = ""; }
+  }) };
+  const rows = [["IBKR", "", "OLD", 1, "", "", ""]];
+  for (let i = 0; i < 6; i++) rows.push(["", "", "", "", "", "", ""]);
+
+  const grouped = _groupFlexAccounts(_readFlexAccounts(_multiAccountFlexXml()).byId,
+    _parseFlexAccounts("U111=IBKR, U222=Roth, U333=Joint"));
+  _planAccountSyncs(rows, grouped.groups, 2, 8).plans.forEach(p => _applyBlockPlan(sheet, p));
+
+  Assert.equal([2, 3, 4, 5].map(r => `${cells[r + ",1"]}:${cells[r + ",3"]}:${cells[r + ",4"]}`).join(" "),
+    "IBKR:AMZN:5 IBKR:MSFT:6 IBKR:Cash:100 Roth:AMZN:7", 'sync: each account lands in its own block');
+}
