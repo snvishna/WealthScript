@@ -26,14 +26,15 @@ A privacy-first, code-driven wealth tracker built entirely inside Google Sheets 
 
 WealthScript is broker-agnostic by default — most users maintain the Brokerage
 Holdings tab by hand, and nothing here changes that. If you happen to use
-Interactive Brokers, you can connect the **Flex Web Service** to refresh one
-account's positions automatically.
+Interactive Brokers, you can connect the **Flex Web Service** to refresh your
+positions and cash balances automatically, for one account or several. It
+imports current holdings, not individual trades.
 
 - **Opt-in.** The sync action only appears in the menu once you've configured a
   provider. Users who don't connect one see a single unobtrusive
   `🔗 Connect IBKR (optional)` entry.
-- **Scoped.** A sync owns exactly one Account Name on the Holdings tab. Rows
-  belonging to any other account are never read or written.
+- **Scoped.** A sync owns only the Account Names you configure on the Holdings
+  tab. Rows belonging to any other account are never written.
 - **Block rebuild, with guards.** The feed is authoritative for the account it
   owns, so its block is rewritten wholesale. A feed carrying no positions is
   treated as a failed request, never an emptied account. A sync that would shrink
@@ -61,12 +62,16 @@ account's positions automatically.
    `Multiplier`, `Strike`, `Expiry`, `PutCall`, `Currency`, `PositionValue`.
    Set *Options* to **Summary** (not Lot-level) so each holding is one row.
 5. Open the **Cash Report** section and enable `Currency` and `EndingCash`.
-6. Delivery configuration: **Format = XML**, **Period = Last Business Day**.
+6. If you have several linked accounts, select all of them under **Accounts** in
+   the delivery configuration, and don't consolidate them. Enable the
+   `AccountId` field in both sections too.
+   Delivery configuration: **Format = XML**, **Period = Last Business Day**.
 7. Save. The query list now shows a numeric **Query ID** — note it down.
 
 > If `Position` is missing, quantity is derived from
 > `positionValue / (markPrice × multiplier)`. That works, but enabling the field
-> is more robust — a position with a zero mark can't be derived.
+> is more robust: without it, a position with a zero mark can't be derived. A
+> worthless one is skipped and reported; any other stops the sync and is named.
 
 **B. Enable the Flex Web Service and generate a token**
 
@@ -81,9 +86,29 @@ account's positions automatically.
 
 13. **WealthScript → 🔗 Connect IBKR (optional)** and paste, in order: the token,
     the Query ID, and the Account Name exactly as it appears in column A of your
-    Brokerage Holdings tab (e.g. `IBKR`).
+    Brokerage Holdings tab (e.g. `IBKR`). For several accounts, see below.
 14. Reload the sheet. The menu now shows **🔗 Sync IBKR Positions**.
 15. Run it once manually and read the report before scheduling anything.
+
+#### Syncing several IBKR accounts
+
+One token and one Flex Query cover every account linked under the same IBKR
+login. (Accounts under separate, unlinked logins aren't supported.)
+
+1. Edit the Flex Query and select every account (step 6 above).
+2. Run **⚙️ Reconfigure IBKR Flex**. Leave the token and Query ID blank to keep
+   them, and in step 3 enter one `ID=Name` pair per account:
+   `U1111111=IBKR, U2222222=IBKR Roth, U3333333=IBKR Joint`.
+   **Keep the existing name for your original account**, otherwise its old rows
+   stay behind and are counted twice.
+3. On **Dashboard & Ledger**, add a row per new account with Asset Class
+   `Brokerage` and exactly the same name.
+4. Run **🔗 Sync IBKR Positions**, then **🛠 Repair Formulas** to link the new
+   Dashboard rows to their holdings.
+
+Giving two IDs the same name combines them into one block. If the report and
+the configured accounts don't match, the sync stops, names the account IDs
+involved and changes nothing. The Holdings tab has 99 usable rows shared by all accounts.
 
 #### Regenerating the token
 
@@ -94,7 +119,7 @@ these two steps together or the sync will start failing with error `1012`.
 2. Set **Should Expire After** to the longest option, leave the IP field blank,
    and click **Generate New Token**. Copy it.
 3. In the sheet: **WealthScript → ⚙️ Reconfigure IBKR Flex** and paste the new
-   token. The Query ID and Account Name are unchanged, but re-enter them.
+   token. Leave the Query ID and Account Name blank to keep them.
 
 Regenerate immediately if a token has ever appeared in a chat log, screenshot,
 commit, or support ticket. A Flex token grants read access to your full

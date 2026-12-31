@@ -47,6 +47,39 @@ function _buildOccSymbol(root, expiry, putCall, strike) {
   return `${String(root || "").toUpperCase()}${yymmdd}${cp}${padded}`;
 }
 
+/** Pure helper: a Flex numeric attribute, or NaN when it is absent or blank. */
+function _flexNumber(value) {
+  const text = String(value === undefined || value === null ? "" : value).trim();
+  return text ? Number(text) : NaN;
+}
+
+/**
+ * Pure helper: explains why _normaliseFlexPosition() returned null.
+ *
+ * Harmless rows must not block a sync: an explicit zero quantity is a closed
+ * position, and a zero mark with a zero value is a worthless one. Neither
+ * changes net worth. Anything else is unreadable and must stop the sync.
+ *
+ * @param {Object<string,string>} attrs
+ * @returns {{harmless: boolean, worthless: boolean, label: string, reason: string}}
+ */
+function _explainUnreadPosition(attrs) {
+  const label = String(attrs.symbol || attrs.underlyingSymbol || "").trim() || "(no symbol)";
+  const verdict = (harmless, worthless, reason) =>
+    ({ harmless: harmless, worthless: worthless, label: label, reason: reason });
+
+  const qty = _flexNumber(attrs.position);
+  const mark = _flexNumber(attrs.markPrice);
+  const value = _flexNumber(attrs.positionValue);
+
+  if (qty === 0) return verdict(true, false, "closed");
+  if (isFinite(qty)) return verdict(false, false, "no Symbol");
+  if (mark === 0 && value === 0) return verdict(true, true, "worth 0 and no Quantity in the report");
+  if (!isFinite(mark)) return verdict(false, false, "no Quantity, and no MarkPrice to work it out from");
+  if (!isFinite(value)) return verdict(false, false, "no Quantity, and no PositionValue to work it out from");
+  return verdict(false, false, `no Quantity, and it can't be worked out (mark ${mark}, value ${value})`);
+}
+
 /**
  * Normalises one Flex OpenPosition into a sheet row spec.
  *
@@ -61,7 +94,7 @@ function _normaliseFlexPosition(attrs) {
   if (!attrs) return null;
 
   const cat = String(attrs.assetCategory || "").toUpperCase();
-  const mark = Number(attrs.markPrice);
+  const mark = _flexNumber(attrs.markPrice);
   const isOption = (cat === "OPT" || cat === "FOP");
   const multiplier = Number(attrs.multiplier) || (isOption ? 100 : 1);
 
@@ -69,9 +102,10 @@ function _normaliseFlexPosition(attrs) {
   // When it is absent, derive it: positionValue = qty * markPrice * multiplier.
   // Reporting a position with an unknowable quantity as "closed" would be far
   // worse than refusing, so return null and let the caller count the failure.
-  let qty = Number(attrs.position);
+  // A blank attribute counts as absent: Number("") is 0, not NaN.
+  let qty = _flexNumber(attrs.position);
   if (!isFinite(qty)) {
-    const value = Number(attrs.positionValue);
+    const value = _flexNumber(attrs.positionValue);
     if (isFinite(value) && isFinite(mark) && mark !== 0 && multiplier !== 0) {
       qty = value / (mark * multiplier);
       // Share counts are whole or finely fractional; scrub float noise.
@@ -297,6 +331,166 @@ function _extractFlexElements(xml, tagName) {
 }
 
 /**
+ * Pure helper: parses the wizard's account setting.
+ *
+ * Two forms are accepted:
+ *  - "IBKR"                          one account, everything goes under this name
+ *  - "U111=Taxable, U222=Roth IRA"   one Holdings name per IBKR account id
+ * Two ids may share a name, which deliberately combines them into one block.
+ *
+ * @param {string} text
+ * @returns {{ok: boolean, error: string, single: string, byId: Object<string,string>, names: Array<string>}}
+ */
+function _parseFlexAccounts(text) {
+  const raw = String(text || "").trim();
+  const fail = error => ({ ok: false, error: error, single: "", byId: {}, names: [] });
+  if (!raw) return fail("No account name entered.");
+  if (raw.indexOf("=") === -1) return { ok: true, error: "", single: raw, byId: {}, names: [raw] };
+
+  const byId = {}, names = [];
+  const entries = raw.split(/[,;\n]/).map(e => e.trim()).filter(e => e);
+  for (let i = 0; i < entries.length; i++) {
+    const at = entries[i].indexOf("=");
+    const id = entries[i].slice(0, Math.max(at, 0)).trim().toUpperCase();
+    const name = entries[i].slice(at + 1).trim();
+    if (at === -1 || !id || !name) {
+      return fail(`Could not read "${entries[i]}". Use AccountID=Name, separated by commas.`);
+    }
+    if (byId[id]) return fail(`Account ${id} is listed twice.`);
+    byId[id] = name;
+    if (names.indexOf(name) === -1) names.push(name);
+  }
+  return { ok: true, error: "", single: "", byId: byId, names: names };
+}
+
+/**
+ * Pure helper: reads a Flex report into positions per IBKR account id.
+ *
+ * A multi-account query nests each account in its own <FlexStatement>. An
+ * element's own accountId wins when present, so a consolidated statement still
+ * splits correctly provided the query includes that field.
+ *
+ * @param {string} xml
+ * @returns {{byId: Object<string,Array<Object>>, unreadable: Array<string>, skipped: Array<string>}}
+ */
+function _readFlexAccounts(xml) {
+  const text = String(xml || "");
+  const byId = {};
+  const unreadable = [], skipped = [];
+
+  const starts = [];
+  const re = /<FlexStatement\b[^>]*>/g;
+  let m;
+  while ((m = re.exec(text)) !== null) starts.push(m.index);
+  const chunks = starts.length ? starts.map((at, i) => text.slice(at, starts[i + 1])) : [text];
+
+  chunks.forEach(chunk => {
+    const head = _extractFlexElements(chunk, "FlexStatement")[0] || {};
+    const statementId = String(head.accountId || "").trim().toUpperCase();
+    const idOf = attrs => {
+      const own = String(attrs.accountId || "").trim().toUpperCase();
+      return own && own !== "-" ? own : statementId;
+    };
+    const bucket = attrs => byId[idOf(attrs)] || (byId[idOf(attrs)] = []);
+    const before = Object.keys(byId).length;
+
+    _extractFlexElements(chunk, "OpenPosition").forEach(a => {
+      const p = _normaliseFlexPosition(a);
+      if (p) { bucket(a).push(p); return; }
+      const why = _explainUnreadPosition(a);
+      const text = `${idOf(a) ? idOf(a) + " " : ""}${why.label}: ${why.reason}`;
+      if (!why.harmless) unreadable.push(text);
+      else if (why.worthless) skipped.push(text);
+    });
+    _extractFlexElements(chunk, "CashReportCurrency").forEach(a => {
+      const c = _normaliseFlexCash(a.currency, a.endingCash || a.endingSettledCash);
+      if (c) bucket(a).push(c);
+    });
+
+    // Remember an account that reported nothing, so it is named rather than lost.
+    if (statementId && Object.keys(byId).length === before) bucket(head);
+  });
+
+  return { byId: byId, unreadable: unreadable, skipped: skipped };
+}
+
+/**
+ * Pure helper: assigns each reported account's positions to a Holdings name.
+ *
+ * Refuses the whole feed on any mismatch between the report and the mapping.
+ * Guessing would either merge accounts with different tax treatment or leave
+ * money off the sheet without saying so.
+ *
+ * @param {Object<string,Array<Object>>} byId - from _readFlexAccounts()
+ * @param {Object} accounts - from _parseFlexAccounts()
+ * @returns {{ok: boolean, reason: string, groups: Array<{name: string, positions: Array}>, empty: Array<string>}}
+ */
+function _groupFlexAccounts(byId, accounts) {
+  const fail = reason => ({ ok: false, reason: reason, groups: [], empty: [] });
+  const ids = Object.keys(byId);
+
+  if (accounts.single) {
+    if (ids.length > 1) {
+      return fail(`The Flex report contains ${ids.length} accounts, but only one name ` +
+        `("${accounts.single}") is configured.\n\nRun ⚙️ Reconfigure IBKR Flex and, in step 3, ` +
+        `enter a name for each account:\n\n${ids.map(id => `${id}=Name`).join(", ")}`);
+    }
+    return { ok: true, reason: "", empty: [],
+             groups: [{ name: accounts.single, positions: ids.length ? byId[ids[0]] : [] }] };
+  }
+
+  const unmapped = ids.filter(id => !accounts.byId[id]);
+  if (unmapped.length) {
+    return fail(`The Flex report contains account(s) with no name configured: ` +
+      `${unmapped.map(id => id || "(no account id)").join(", ")}.\n\nAdd them in step 3 of ` +
+      `⚙️ Reconfigure IBKR Flex, or remove them from the Flex Query.`);
+  }
+  const missing = Object.keys(accounts.byId).filter(id => !byId[id]);
+  if (missing.length) {
+    return fail(`The Flex report is missing configured account(s): ${missing.join(", ")}.\n\n` +
+      `In Client Portal, edit the Flex Query and select every account under Accounts.`);
+  }
+
+  const all = accounts.names.map(name => ({
+    name: name,
+    positions: ids.filter(id => accounts.byId[id] === name)
+      .reduce((acc, id) => acc.concat(byId[id]), [])
+  }));
+  const groups = all.filter(g => g.positions.length);
+  if (!groups.length) return fail("The feed returned no positions for any account. Nothing was changed.");
+  return { ok: true, reason: "", groups: groups,
+           empty: all.filter(g => !g.positions.length).map(g => g.name) };
+}
+
+/**
+ * Pure helper: plans every account's block before anything is written, so one
+ * account that doesn't fit cannot leave the sheet half synced. Each plan sees
+ * the grid as the previous ones will leave it; apply them in order.
+ *
+ * @param {Array<Array<*>>} existingRows - A..G values starting at firstRow
+ * @param {Array<{name: string, positions: Array}>} groups
+ * @param {number} firstRow
+ * @param {number} lastRow
+ * @returns {{ok: boolean, reason: string, plans: Array<Object>}}
+ */
+function _planAccountSyncs(existingRows, groups, firstRow, lastRow) {
+  const grid = existingRows.map(r => r.slice());
+  const plans = [];
+  for (let i = 0; i < groups.length; i++) {
+    const plan = _planBlockSync(grid, groups[i].positions, groups[i].name, firstRow, lastRow);
+    if (!plan.ok) return { ok: false, reason: plan.reason, plans: [] };
+    plan.accountName = groups[i].name;
+    plan.writes.forEach(w => {
+      grid[w.row - firstRow][0] = plan.accountName;
+      grid[w.row - firstRow][2] = w.spec.ticker;
+    });
+    plan.clears.forEach(r => { grid[r - firstRow][0] = ""; grid[r - firstRow][2] = ""; });
+    plans.push(plan);
+  }
+  return { ok: true, reason: "", plans: plans };
+}
+
+/**
  * Pure helper: reads Status / ErrorCode / ErrorMessage from a Flex response.
  * @param {string} xml
  * @returns {{ok: boolean, referenceCode: string, error: string}}
@@ -321,7 +515,7 @@ function _parseFlexEnvelope(xml) {
  * WIZARD & FETCH
  * ------------------------------------------------------------------ */
 
-/** True when a Flex token, query id and account name are all configured. */
+/** True when a Flex token, query id and account setting are all configured. */
 function isIbkrFlexConfigured() {
   const p = PropertiesService.getDocumentProperties();
   return !!(p.getProperty(FLEX_PROP_TOKEN) && p.getProperty(FLEX_PROP_QUERY) && p.getProperty(FLEX_PROP_ACCOUNT));
@@ -336,39 +530,59 @@ function setupIbkrFlexWizard() {
   const ui = SpreadsheetApp.getUi();
   const props = PropertiesService.getDocumentProperties();
 
+  // On reconfigure a blank answer keeps the stored value, so renewing an
+  // expired token doesn't mean re-entering everything else.
+  const oldToken = props.getProperty(FLEX_PROP_TOKEN) || "";
+  const oldQuery = props.getProperty(FLEX_PROP_QUERY) || "";
+  const oldAccounts = props.getProperty(FLEX_PROP_ACCOUNT) || "";
+
   const tokenRes = ui.prompt("IBKR Flex — step 1 of 3",
     "Paste your Flex Web Service token.\n\n" +
     "Client Portal > Performance & Reports > Flex Queries >\n" +
     "Flex Web Service Configuration > Generate New Token.\n\n" +
     "IMPORTANT: set 'Should Expire After' to the longest option. The\n" +
     "default is 6 hours, which will break scheduled syncs.\n" +
-    "Leave 'Valid For IP Address' BLANK — Google's servers change IP.",
+    "Leave 'Valid For IP Address' BLANK — Google's servers change IP." +
+    (oldToken ? "\n\nLeave blank to keep the current token." : ""),
     ui.ButtonSet.OK_CANCEL);
   if (tokenRes.getSelectedButton() !== ui.Button.OK) return;
-  const token = String(tokenRes.getResponseText()).trim();
+  const token = String(tokenRes.getResponseText()).trim() || oldToken;
   if (!token) { ui.alert("No token entered — setup cancelled."); return; }
 
   const queryRes = ui.prompt("IBKR Flex — step 2 of 3",
-    "Paste your Flex Query ID (the numeric id shown next to the query).",
+    "Paste your Flex Query ID (the numeric id shown next to the query)." +
+    (oldQuery ? `\n\nLeave blank to keep the current one (${oldQuery}).` : ""),
     ui.ButtonSet.OK_CANCEL);
   if (queryRes.getSelectedButton() !== ui.Button.OK) return;
-  const queryId = String(queryRes.getResponseText()).trim();
+  const queryId = String(queryRes.getResponseText()).trim() || oldQuery;
 
   const acctRes = ui.prompt("IBKR Flex — step 3 of 3",
     "Which Account Name on the Brokerage Holdings tab does this feed own?\n\n" +
-    "Must match column A exactly (e.g. IBKR). Sync only ever writes to rows\n" +
-    "carrying this name; everything else is left alone.",
+    "One account: enter its name, e.g. IBKR\n" +
+    "Several accounts: enter ID=Name pairs separated by commas, e.g.\n" +
+    "U1111111=IBKR, U2222222=IBKR Roth, U3333333=IBKR Joint\n\n" +
+    "Names must match column A exactly. Sync only ever writes to rows\n" +
+    "carrying these names; everything else is left alone." +
+    (oldAccounts ? `\n\nLeave blank to keep the current setting (${oldAccounts}).` : ""),
     ui.ButtonSet.OK_CANCEL);
   if (acctRes.getSelectedButton() !== ui.Button.OK) return;
-  const accountName = String(acctRes.getResponseText()).trim();
+  const accountText = String(acctRes.getResponseText()).trim() || oldAccounts;
 
-  if (!queryId || !accountName) { ui.alert("Incomplete — setup cancelled."); return; }
+  if (!queryId || !accountText) { ui.alert("Incomplete — setup cancelled."); return; }
+  const accounts = _parseFlexAccounts(accountText);
+  if (!accounts.ok) { ui.alert(`${accounts.error}\n\nSetup cancelled — nothing was changed.`); return; }
+
+  // Rows under a name the sync no longer owns stay put and would be counted
+  // alongside the same positions written under the new name.
+  const dropped = _parseFlexAccounts(oldAccounts).names.filter(n => accounts.names.indexOf(n) === -1);
 
   props.setProperty(FLEX_PROP_TOKEN, token);
   props.setProperty(FLEX_PROP_QUERY, queryId);
-  props.setProperty(FLEX_PROP_ACCOUNT, accountName);
+  props.setProperty(FLEX_PROP_ACCOUNT, accountText);
 
   ui.alert("✅ IBKR Flex configured.\n\n" +
+    (dropped.length ? `⚠️ Sync no longer manages: ${dropped.join(", ")}. Delete any leftover rows under ` +
+      "that name on the Holdings tab, or those positions will be counted twice.\n\n" : "") +
     "Reload the sheet to see '🔗 Sync IBKR Positions' in the menu.\n\n" +
     "Run it manually first and read the report before scheduling it.");
 }
@@ -414,7 +628,7 @@ function _fetchFlexStatement() {
  * ------------------------------------------------------------------ */
 
 /**
- * Menu action: rebuilds this account's block on the Brokerage Holdings tab.
+ * Menu action: rebuilds each configured IBKR account's block on the Brokerage Holdings tab.
  *
  * Column B is never written. In the stock layout it is a plain text category;
  * many users replace it with their own classification formula, and the sync has
@@ -429,13 +643,13 @@ function syncIbkrPositions(ss_inject, silent = false) {
   const ss = _resolveSpreadsheet(ss_inject);
   const sheet = ss.getSheetByName("Brokerage Holdings");
   const props = PropertiesService.getDocumentProperties();
-  const accountName = props.getProperty(FLEX_PROP_ACCOUNT);
+  const accounts = _parseFlexAccounts(props.getProperty(FLEX_PROP_ACCOUNT));
   const ui = silent ? null : SpreadsheetApp.getUi();
 
   const bail = notes => ({ written: 0, cleared: 0, notes: notes });
 
   if (!sheet) return bail(["Brokerage Holdings tab not found."]);
-  if (!accountName) return bail(["IBKR Flex is not configured."]);
+  if (!accounts.ok) return bail(["IBKR Flex is not configured."]);
 
   const headerProblems = _auditHeaders(ss);
   if (headerProblems.length) {
@@ -448,59 +662,100 @@ function syncIbkrPositions(ss_inject, silent = false) {
 
   const fetched = _fetchFlexStatement();
   if (!fetched.ok) {
-    if (ui) ui.alert(`🛑 IBKR Flex request failed.\n\n${fetched.error}`);
+    const hint = fetched.error.indexOf("1012") === 0
+      ? "\n\nGenerate a new token in Client Portal (Performance & Reports > Flex Queries >\n" +
+        "Flex Web Service Configuration), then run ⚙️ Reconfigure IBKR Flex and paste it.\n" +
+        "Leave the other two steps blank to keep them."
+      : "";
+    if (ui) ui.alert(`🛑 IBKR Flex request failed.\n\n${fetched.error}${hint}`);
     return bail([fetched.error]);
   }
 
-  const positions = [];
-  let unparseable = 0;
-  _extractFlexElements(fetched.xml, "OpenPosition").forEach(a => {
-    const p = _normaliseFlexPosition(a);
-    if (p) positions.push(p); else unparseable++;
-  });
-  _extractFlexElements(fetched.xml, "CashReportCurrency").forEach(a => {
-    const c = _normaliseFlexCash(a.currency, a.endingCash || a.endingSettledCash);
-    if (c) positions.push(c);
-  });
+  const report = _readFlexAccounts(fetched.xml);
 
   // If the report carried positions we could not read, stop. Writing a partial
   // block would silently drop whatever failed to parse.
-  if (unparseable > 0) {
-    const msg = [`🛑 Sync aborted — ${unparseable} position(s) in the Flex report could not be read.`, "",
-      "Usually the Flex Query is missing a field. In Client Portal, edit the query and",
-      "make sure the Open Positions section includes Quantity (Position), MarkPrice,",
-      "Multiplier, Symbol, UnderlyingSymbol, AssetCategory, Strike, Expiry and Put/Call.",
-      "", "Nothing was changed."].join("\n");
+  if (report.unreadable.length) {
+    const msg = [`🛑 Sync aborted — ${report.unreadable.length} position(s) in the Flex report could not be read.`, ""]
+      .concat(report.unreadable.slice(0, 15).map(t => "  • " + t))
+      .concat(["", "In Client Portal, edit the Flex Query and enable Quantity (Position) in the",
+        "Open Positions section, along with Symbol, MarkPrice, PositionValue and Multiplier.",
+        "", "Nothing was changed."]).join("\n");
     if (ui) ui.alert(msg);
-    return bail([`${unparseable} unparseable positions`]);
+    return bail(report.unreadable);
   }
 
   const rows = sheet.getRange(HOLDINGS_FIRST_ROW, 1, HOLDINGS_NUM_ROWS, 7).getValues();
-  const plan = _planBlockSync(rows, positions, accountName, HOLDINGS_FIRST_ROW, HOLDINGS_LAST_ROW);
+  const grouped = _groupFlexAccounts(report.byId, accounts);
+  const planned = grouped.ok
+    ? _planAccountSyncs(rows, grouped.groups, HOLDINGS_FIRST_ROW, HOLDINGS_LAST_ROW)
+    : grouped;
 
-  if (!plan.ok) {
-    if (ui) ui.alert(`🛑 Sync aborted.\n\n${plan.reason}`);
-    return bail([plan.reason]);
+  if (!planned.ok) {
+    if (ui) ui.alert(`🛑 Sync aborted.\n\n${planned.reason}`);
+    return bail([planned.reason]);
   }
+  const plans = planned.plans;
 
-  if (plan.shrinkRatio > SYNC_MAX_SHRINK) {
-    const pct = Math.round(plan.shrinkRatio * 100);
-    const question = [`⚠️ This sync would remove ${pct}% of the ${accountName} rows.`, "",
-      `Positions in the feed: ${positions.length}`,
-      `Rows to be cleared: ${plan.clears.length}`, "",
-      plan.removed.length ? "Tickers disappearing: " + plan.removed.slice(0, 20).join(", ") : "",
-      "", "A drop this large usually means an incomplete feed rather than closed",
-      "positions. Proceed anyway?"].join("\n");
-    if (!ui) return bail([`Refused: would remove ${pct}% of rows (silent mode)`]);
+  const shrinking = plans.filter(p => p.shrinkRatio > SYNC_MAX_SHRINK);
+  if (shrinking.length) {
+    const summary = shrinking.map(p => `${p.accountName}: ${Math.round(p.shrinkRatio * 100)}%`).join(", ");
+    const question = ["⚠️ This sync would remove a large share of existing rows.", ""]
+      .concat(shrinking.map(p => `  • ${p.accountName}: ${Math.round(p.shrinkRatio * 100)}% fewer rows, ` +
+        `${p.writes.length} position(s) in the feed` +
+        (p.removed.length ? `. Disappearing: ${p.removed.slice(0, 20).join(", ")}` : "")))
+      .concat(["", "A drop this large usually means an incomplete feed rather than closed",
+        "positions. Proceed anyway?"]).join("\n");
+    if (!ui) return bail([`Refused: would remove too many rows (${summary}) (silent mode)`]);
     if (ui.alert("Unusually large change", question, ui.ButtonSet.YES_NO) !== ui.Button.YES) {
       ui.alert("Cancelled — nothing was changed.");
       return bail(["Cancelled by user"]);
     }
   }
 
+  plans.forEach(plan => _applyBlockPlan(sheet, plan));
+
+  // Sync legitimately reshapes the grid, so the accepted baseline moves with it.
+  _saveFormulaBaseline(ss);
+
+  const notes = grouped.empty.map(n => `${n}: no positions or cash in the feed — its rows were left unchanged.`)
+    .concat(report.skipped.map(t => `Skipped ${t}`));
+  const names = plans.map(p => p.accountName);
+  _auditBrokerageLinks(ss).orphaned.filter(o => names.indexOf(o.account) > -1).forEach(o =>
+    notes.push(`${o.account}: no Brokerage row on the Dashboard & Ledger tab, so it is NOT counted in ` +
+               "your net worth. Add a row with this exact name, then run 🛠 Repair Formulas."));
+
+  if (ui) {
+    const lines = ["✅ IBKR sync complete.", ""];
+    plans.forEach(p => {
+      const verb = p.bootstrap ? "created" : (p.relocated ? "rebuilt and MOVED" : "rebuilt");
+      lines.push(`${p.accountName}: ${verb}, ${p.writes.length} row(s) ` +
+        `(rows ${p.startRow}–${p.startRow + p.writes.length - 1}), ${p.clears.length} stale row(s) cleared`);
+      if (p.removed.length) lines.push(`  No longer held: ${p.removed.slice(0, 15).join(", ")}`);
+    });
+    if (plans.some(p => p.relocated)) {
+      lines.push("", "A block moves when it outgrows its previous position.",
+                     "Check that its Dashboard row still totals correctly.");
+    }
+    if (notes.length) lines.push("", ...notes.map(n => "⚠️ " + n));
+    lines.push("", "Option marks are end-of-day from the Flex statement.",
+                   "Equities keep live GOOGLEFINANCE prices.");
+    ui.alert(lines.join("\n"));
+  }
+
+  const total = key => plans.reduce((n, p) => n + p[key].length, 0);
+  return { written: total("writes"), cleared: total("clears"), notes: notes };
+}
+
+/**
+ * Writes one planned account block to the Holdings tab.
+ * @param {SpreadsheetApp.Sheet} sheet
+ * @param {Object} plan - from _planAccountSyncs()
+ */
+function _applyBlockPlan(sheet, plan) {
   plan.writes.forEach(w => {
     const spec = w.spec;
-    sheet.getRange(w.row, 1).setValue(accountName);
+    sheet.getRange(w.row, 1).setValue(plan.accountName);
     sheet.getRange(w.row, 3).setValue(spec.ticker);
     sheet.getRange(w.row, 4).setValue(spec.quantity);
     sheet.getRange(w.row, 7).setValue(spec.currency || "");
@@ -529,30 +784,4 @@ function syncIbkrPositions(ss_inject, silent = false) {
     sheet.getRange(r, 5).setFormula(_holdingsRowFormulas(r).E);
     sheet.getRange(r, 6).setFormula(_holdingsRowFormulas(r).F);
   });
-
-  // Sync legitimately reshapes the grid, so the accepted baseline moves with it.
-  _saveFormulaBaseline(ss);
-
-  if (ui) {
-    const headline = plan.bootstrap
-      ? `✅ Created the ${accountName} block from IBKR.`
-      : (plan.relocated
-          ? `✅ Rebuilt and MOVED the ${accountName} block from IBKR.`
-          : `✅ Rebuilt the ${accountName} block from IBKR.`);
-    const lines = [headline, "",
-      `Rows written: ${plan.writes.length} (rows ${plan.startRow}–${plan.startRow + plan.writes.length - 1})`,
-      `Stale rows cleared: ${plan.clears.length}`];
-    if (plan.relocated) {
-      lines.push("", "The block moved because it outgrew its previous position.",
-                     "Check that the Dashboard row for this account still totals correctly.");
-    }
-    if (plan.removed.length) {
-      lines.push("", "No longer held:", ...plan.removed.slice(0, 15).map(t => "  • " + t));
-    }
-    lines.push("", "Option marks are end-of-day from the Flex statement.",
-                   "Equities keep live GOOGLEFINANCE prices.");
-    ui.alert(lines.join("\n"));
-  }
-
-  return { written: plan.writes.length, cleared: plan.clears.length, notes: plan.notes || [] };
 }
