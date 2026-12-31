@@ -338,7 +338,7 @@ function test_readFlexAccounts() {
   Assert.equal(Object.keys(r.byId).join(), "U111,U222,U333", 'read: every account is found, even an empty one');
   Assert.equal(r.byId.U111.length, 3, 'read: positions and cash stay with their account');
   Assert.equal(r.byId.U222[0].quantity, 7, 'read: the same ticker in two accounts is not mixed up');
-  Assert.equal(r.unparseable, 0, 'read: nothing unparseable');
+  Assert.equal(r.unreadable.length, 0, 'read: nothing unparseable');
 
   const consolidated = _readFlexAccounts('<FlexStatement accountId="ALL">' +
     '<OpenPosition accountId="U111" symbol="A" position="1" markPrice="1" assetCategory="STK" />' +
@@ -406,4 +406,29 @@ function test_syncIbkrPositionsAcrossAccounts() {
 
   Assert.equal([2, 3, 4, 5].map(r => `${cells[r + ",1"]}:${cells[r + ",3"]}:${cells[r + ",4"]}`).join(" "),
     "IBKR:AMZN:5 IBKR:MSFT:6 IBKR:Cash:100 Roth:AMZN:7", 'sync: each account lands in its own block');
+}
+
+function test_readFlexAccountsNamesUnreadPositions() {
+  const read = attrs => _readFlexAccounts(
+    `<FlexStatement accountId="U111"><OpenPosition assetCategory="STK" ${attrs} /></FlexStatement>`);
+
+  const bad = read('symbol="XYZ" markPrice="0" positionValue="100"');
+  Assert.equal(bad.unreadable.length, 1, 'unread: a position with real value but no quantity stops the sync');
+  Assert.isTrue(bad.unreadable[0].indexOf("U111 XYZ") === 0, 'unread: the account and symbol are named');
+
+  const blank = read('symbol="XYZ" position="" markPrice="" positionValue=""');
+  Assert.equal(blank.unreadable.length, 1, 'unread: blank fields are missing data, not zeros');
+
+  const worthless = read('symbol="DEAD" markPrice="0" positionValue="0"');
+  Assert.equal(worthless.unreadable.length, 0, 'unread: a worthless position does not block the sync');
+  Assert.equal(worthless.skipped.length, 1, 'unread: but it is reported');
+
+  const closed = read('symbol="SOLD" position="0" markPrice="5" positionValue="0"');
+  Assert.equal(closed.unreadable.length + closed.skipped.length, 0, 'unread: a closed position is ignored');
+
+  const held = read('symbol="DEAD" position="40" markPrice="0" positionValue="0"');
+  Assert.equal(held.byId.U111[0].quantity, 40, 'unread: with Quantity enabled a worthless position still syncs');
+
+  const derived = read('symbol="AAPL" position="" markPrice="10" positionValue="50"');
+  Assert.equal(derived.byId.U111[0].quantity, 5, 'unread: a blank quantity is still derived from value');
 }

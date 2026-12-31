@@ -70,7 +70,8 @@ imports current holdings, not individual trades.
 
 > If `Position` is missing, quantity is derived from
 > `positionValue / (markPrice × multiplier)`. That works, but enabling the field
-> is more robust — a position with a zero mark can't be derived.
+> is more robust: without it, a position with a zero mark can't be derived. A
+> worthless one is skipped and reported; any other stops the sync and is named.
 
 **B. Enable the Flex Web Service and generate a token**
 

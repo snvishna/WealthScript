@@ -47,6 +47,39 @@ function _buildOccSymbol(root, expiry, putCall, strike) {
   return `${String(root || "").toUpperCase()}${yymmdd}${cp}${padded}`;
 }
 
+/** Pure helper: a Flex numeric attribute, or NaN when it is absent or blank. */
+function _flexNumber(value) {
+  const text = String(value === undefined || value === null ? "" : value).trim();
+  return text ? Number(text) : NaN;
+}
+
+/**
+ * Pure helper: explains why _normaliseFlexPosition() returned null.
+ *
+ * Harmless rows must not block a sync: an explicit zero quantity is a closed
+ * position, and a zero mark with a zero value is a worthless one. Neither
+ * changes net worth. Anything else is unreadable and must stop the sync.
+ *
+ * @param {Object<string,string>} attrs
+ * @returns {{harmless: boolean, worthless: boolean, label: string, reason: string}}
+ */
+function _explainUnreadPosition(attrs) {
+  const label = String(attrs.symbol || attrs.underlyingSymbol || "").trim() || "(no symbol)";
+  const verdict = (harmless, worthless, reason) =>
+    ({ harmless: harmless, worthless: worthless, label: label, reason: reason });
+
+  const qty = _flexNumber(attrs.position);
+  const mark = _flexNumber(attrs.markPrice);
+  const value = _flexNumber(attrs.positionValue);
+
+  if (qty === 0) return verdict(true, false, "closed");
+  if (isFinite(qty)) return verdict(false, false, "no Symbol");
+  if (mark === 0 && value === 0) return verdict(true, true, "worth 0 and no Quantity in the report");
+  if (!isFinite(mark)) return verdict(false, false, "no Quantity, and no MarkPrice to work it out from");
+  if (!isFinite(value)) return verdict(false, false, "no Quantity, and no PositionValue to work it out from");
+  return verdict(false, false, `no Quantity, and it can't be worked out (mark ${mark}, value ${value})`);
+}
+
 /**
  * Normalises one Flex OpenPosition into a sheet row spec.
  *
@@ -61,7 +94,7 @@ function _normaliseFlexPosition(attrs) {
   if (!attrs) return null;
 
   const cat = String(attrs.assetCategory || "").toUpperCase();
-  const mark = Number(attrs.markPrice);
+  const mark = _flexNumber(attrs.markPrice);
   const isOption = (cat === "OPT" || cat === "FOP");
   const multiplier = Number(attrs.multiplier) || (isOption ? 100 : 1);
 
@@ -69,9 +102,10 @@ function _normaliseFlexPosition(attrs) {
   // When it is absent, derive it: positionValue = qty * markPrice * multiplier.
   // Reporting a position with an unknowable quantity as "closed" would be far
   // worse than refusing, so return null and let the caller count the failure.
-  let qty = Number(attrs.position);
+  // A blank attribute counts as absent: Number("") is 0, not NaN.
+  let qty = _flexNumber(attrs.position);
   if (!isFinite(qty)) {
-    const value = Number(attrs.positionValue);
+    const value = _flexNumber(attrs.positionValue);
     if (isFinite(value) && isFinite(mark) && mark !== 0 && multiplier !== 0) {
       qty = value / (mark * multiplier);
       // Share counts are whole or finely fractional; scrub float noise.
@@ -337,12 +371,12 @@ function _parseFlexAccounts(text) {
  * splits correctly provided the query includes that field.
  *
  * @param {string} xml
- * @returns {{byId: Object<string,Array<Object>>, unparseable: number}}
+ * @returns {{byId: Object<string,Array<Object>>, unreadable: Array<string>, skipped: Array<string>}}
  */
 function _readFlexAccounts(xml) {
   const text = String(xml || "");
   const byId = {};
-  let unparseable = 0;
+  const unreadable = [], skipped = [];
 
   const starts = [];
   const re = /<FlexStatement\b[^>]*>/g;
@@ -353,16 +387,20 @@ function _readFlexAccounts(xml) {
   chunks.forEach(chunk => {
     const head = _extractFlexElements(chunk, "FlexStatement")[0] || {};
     const statementId = String(head.accountId || "").trim().toUpperCase();
-    const bucket = attrs => {
+    const idOf = attrs => {
       const own = String(attrs.accountId || "").trim().toUpperCase();
-      const id = own && own !== "-" ? own : statementId;
-      return byId[id] || (byId[id] = []);
+      return own && own !== "-" ? own : statementId;
     };
+    const bucket = attrs => byId[idOf(attrs)] || (byId[idOf(attrs)] = []);
     const before = Object.keys(byId).length;
 
     _extractFlexElements(chunk, "OpenPosition").forEach(a => {
       const p = _normaliseFlexPosition(a);
-      if (p) bucket(a).push(p); else unparseable++;
+      if (p) { bucket(a).push(p); return; }
+      const why = _explainUnreadPosition(a);
+      const text = `${idOf(a) ? idOf(a) + " " : ""}${why.label}: ${why.reason}`;
+      if (!why.harmless) unreadable.push(text);
+      else if (why.worthless) skipped.push(text);
     });
     _extractFlexElements(chunk, "CashReportCurrency").forEach(a => {
       const c = _normaliseFlexCash(a.currency, a.endingCash || a.endingSettledCash);
@@ -373,7 +411,7 @@ function _readFlexAccounts(xml) {
     if (statementId && Object.keys(byId).length === before) bucket(head);
   });
 
-  return { byId: byId, unparseable: unparseable };
+  return { byId: byId, unreadable: unreadable, skipped: skipped };
 }
 
 /**
@@ -634,18 +672,17 @@ function syncIbkrPositions(ss_inject, silent = false) {
   }
 
   const report = _readFlexAccounts(fetched.xml);
-  const unparseable = report.unparseable;
 
   // If the report carried positions we could not read, stop. Writing a partial
   // block would silently drop whatever failed to parse.
-  if (unparseable > 0) {
-    const msg = [`🛑 Sync aborted — ${unparseable} position(s) in the Flex report could not be read.`, "",
-      "Usually the Flex Query is missing a field. In Client Portal, edit the query and",
-      "make sure the Open Positions section includes Quantity (Position), MarkPrice,",
-      "Multiplier, Symbol, UnderlyingSymbol, AssetCategory, Strike, Expiry and Put/Call.",
-      "", "Nothing was changed."].join("\n");
+  if (report.unreadable.length) {
+    const msg = [`🛑 Sync aborted — ${report.unreadable.length} position(s) in the Flex report could not be read.`, ""]
+      .concat(report.unreadable.slice(0, 15).map(t => "  • " + t))
+      .concat(["", "In Client Portal, edit the Flex Query and enable Quantity (Position) in the",
+        "Open Positions section, along with Symbol, MarkPrice, PositionValue and Multiplier.",
+        "", "Nothing was changed."]).join("\n");
     if (ui) ui.alert(msg);
-    return bail([`${unparseable} unparseable positions`]);
+    return bail(report.unreadable);
   }
 
   const rows = sheet.getRange(HOLDINGS_FIRST_ROW, 1, HOLDINGS_NUM_ROWS, 7).getValues();
@@ -681,7 +718,8 @@ function syncIbkrPositions(ss_inject, silent = false) {
   // Sync legitimately reshapes the grid, so the accepted baseline moves with it.
   _saveFormulaBaseline(ss);
 
-  const notes = grouped.empty.map(n => `${n}: no positions or cash in the feed — its rows were left unchanged.`);
+  const notes = grouped.empty.map(n => `${n}: no positions or cash in the feed — its rows were left unchanged.`)
+    .concat(report.skipped.map(t => `Skipped ${t}`));
   const names = plans.map(p => p.accountName);
   _auditBrokerageLinks(ss).orphaned.filter(o => names.indexOf(o.account) > -1).forEach(o =>
     notes.push(`${o.account}: no Brokerage row on the Dashboard & Ledger tab, so it is NOT counted in ` +
